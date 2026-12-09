@@ -89,7 +89,6 @@ Google Drive/Github Backups/
 ├── scripts/metadata.sh        Per-repo GitHub API metadata export (issues/PRs/releases/wiki)
 ├── scripts/expand_lfs_zip.py  Replaces LFS pointer files in source zips with real objects
 ├── public/app-icon.svg        TruongTemplate dark-slate app icon
-├── AGENTS.md                  Repo hygiene: README-only docs, local-only scratch
 ├── .gitignore                 OS junk, secrets, build outputs, local agent files
 └── README.md
 ```
