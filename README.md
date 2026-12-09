@@ -30,7 +30,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 - Private repositories included — enumeration uses the token's full repo visibility, not just public listings. Because workflow logs are public, private repositories appear there only as `private repository N` placeholders; per-repo tool output is captured and never printed on success.
 - Hourly schedule (at minute 17 every hour, UTC) with manual dispatch from the Actions tab.
 - Incremental `rclone sync` uploads: only new and changed objects cross the network each week.
-- Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives.
+- Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives. A count-only orphan check each run reports how many such frozen folders exist (names never printed); they are never auto-deleted.
 - A browsable `<repo>.src.zip` snapshot of the default branch's working tree sits next to every mirror — unzip for plain source files, no git required.
 - A `<repo>-metadata/` snapshot exports what git cannot contain: issues, pull requests with reviews and comments, releases (metadata for all; asset binaries for the latest release only, to bound storage), labels, milestones, collaborators, rulesets and default-branch protection, a recent Actions runs list, security alerts where the token permits, and a mirror of the wiki when one is enabled.
 
@@ -40,6 +40,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 - Credentials live exclusively in encrypted Actions secrets; the built-in `GITHUB_TOKEN` is scoped to `contents: read` and is never used to reach private repos.
 - Git authentication travels in an HTTP header rather than a credential URL, and every mirror's remote is reset to a clean `https://github.com/...` URL before upload, so no token can be backed up inside a `.git/config`.
 - A concurrency guard prevents overlapping runs, and jobs are capped at six hours.
+- A history-divergence guard snapshots the previous Drive mirror, metadata, and source zip into `.snapshots/<repo>/<timestamp>/` before sync when upstream deletes a branch/tag or force-pushes (ordinary fast-forward pushes trigger nothing); an emptied repo's mirror sync is skipped entirely so its last backup cannot be wiped. The newest three snapshots per repo are kept, bounding snapshot storage to roughly three times the mirror+zip+metadata size of any repeatedly rewritten repo.
 - An optional rclone `crypt` remote encrypts file names and contents before they reach Drive.
 
 **Recoverable**

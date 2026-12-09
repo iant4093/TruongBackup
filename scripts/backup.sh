@@ -19,6 +19,7 @@ REPO_AFFILIATION="${REPO_AFFILIATION:-owner}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
+RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 
 # --- rclone config -----------------------------------------------------------
 if [[ -n "${RCLONE_CONFIG_CONTENT:-}" ]]; then
@@ -62,12 +63,99 @@ fi
 total=${#ENTRIES[@]}
 echo "Found ${total} repositories; backing up to ${DRIVE_REMOTE}:${DRIVE_ROOT}"
 
+# --- ref listing / divergence snapshots --------------------------------------
+# A rolling mirror overwrites whatever Drive had. To protect against
+# accidental loss (deleted branch/tag, force-push rewrite, emptied repo),
+# the previous Drive artifacts are snapshotted before sync IF upstream
+# history diverged from what Drive holds: a stored ref missing upstream,
+# or a changed ref whose old commit is not an ancestor of the new one.
+# Ordinary fast-forward pushes (old commit still an ancestor) trigger no
+# snapshot. Snapshots live at .snapshots/<repo>/<timestamp>/ and the
+# newest 3 per repo are kept. refs/pull/* are excluded from detection:
+# PR merge refs legitimately change on every PR update.
+refs_from_packed_file() {
+  awk '!/^#/ && !/^\^/ && NF == 2 {print $2" "$1}' "$1" 2>/dev/null | sort
+}
+
+list_local_refs() {
+  local dest="$1" out="$2"
+  local tmp="$WORK_DIR/.refs-raw"
+  : >"$tmp"
+  if [[ -f "$dest/packed-refs" ]]; then
+    refs_from_packed_file "$dest/packed-refs" >>"$tmp"
+  fi
+  if [[ -d "$dest/refs" ]]; then
+    find "$dest/refs" -type f | sort | while IFS= read -r f; do
+      rel="${f#"$dest"/}"
+      h="$(tr -d ' \r\n' <"$f")"
+      if [[ -n "$h" ]]; then
+        printf '%s %s\n' "$rel" "$h"
+      fi
+    done >>"$tmp"
+  fi
+  awk '{m[$1] = $2} END {for (k in m) print k" "m[k]}' "$tmp" | sort >"$out"
+}
+
+list_remote_refs() {
+  local repo="$1" out="$2"
+  local root="${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git"
+  local tmp="$WORK_DIR/.refs-raw" packed="$WORK_DIR/.remote-packed"
+  : >"$tmp"
+  : >"$packed"
+  rclone cat "${root}/packed-refs" >"$packed" 2>/dev/null || true
+  if [[ -s "$packed" ]]; then
+    refs_from_packed_file "$packed" >>"$tmp"
+  fi
+  rclone lsf --recursive "${root}/refs" 2>/dev/null | while IFS= read -r p; do
+    case "$p" in
+      */) continue ;;
+      "") continue ;;
+    esac
+    h="$(rclone cat "${root}/refs/${p}" 2>/dev/null | tr -d ' \r\n')"
+    if [[ -n "$h" ]]; then
+      printf 'refs/%s %s\n' "$p" "$h"
+    fi
+  done >>"$tmp"
+  awk '{m[$1] = $2} END {for (k in m) print k" "m[k]}' "$tmp" | sort >"$out"
+}
+
+# Copy the current Drive artifacts for one repo into a timestamped snapshot
+# (mirror + metadata JSONs + source zip; release-asset binaries excluded —
+# they are latest-only by policy and re-downloadable from the release).
+# Prunes to the newest 3 snapshots for that repo.
+snapshot_current() {
+  local repo="$1"
+  local bare="${repo##*/}"
+  local root="${DRIVE_REMOTE}:${DRIVE_ROOT}"
+  local snap="${root}/.snapshots/${repo}/${RUN_TS}"
+  echo "snapshot: upstream history diverged or was emptied; preserving current Drive backup under .snapshots/${repo}/${RUN_TS}"
+  rclone copy "${root}/${repo}.git" "${snap}/mirror" || return 1
+  if rclone lsl "${root}/${repo}-metadata/repo.json" >/dev/null 2>&1; then
+    rclone copy "${root}/${repo}-metadata" "${snap}/metadata" \
+      --exclude "release-assets/**" || true
+  fi
+  if rclone lsl "${root}/${repo}.src.zip" >/dev/null 2>&1; then
+    rclone copyto "${root}/${repo}.src.zip" "${snap}/${bare}.src.zip" || true
+  fi
+  local names count oldest
+  names="$(rclone lsd "${root}/.snapshots/${repo}" 2>/dev/null | awk '{print $NF}' | sort)"
+  count="$(printf '%s\n' "$names" | grep -c . || true)"
+  while [[ "$count" -gt 3 ]]; do
+    oldest="$(printf '%s\n' "$names" | head -1)"
+    rclone purge "${root}/.snapshots/${repo}/${oldest}" || break
+    names="$(printf '%s\n' "$names" | tail -n +2)"
+    count=$((count - 1))
+  done
+}
+
 # Clone + sync one repo with ALL tool output captured to a per-repo log file.
 # On success that log is discarded (the public log shows only the label).
 # On failure a sanitized tail is printed instead: the full name, the bare
 # repo name, and the auth header are replaced before anything is shown.
 backup_one() {
   local repo="$1" dest="$2"
+  local local_refs="$WORK_DIR/current.refs" remote_refs="$WORK_DIR/remote.refs"
+  local skip_mirror=0 diverged=0 ref old_hash new_hash
   if [[ -d "$dest" ]]; then
     # Reused local checkout (when run on your own machine): update in place.
     git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" fetch --prune origin
@@ -83,10 +171,47 @@ backup_one() {
   # Belt-and-braces: the remote URL stored in the backup must be token-free.
   git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
 
-  # rclone sync uploads only what changed since last week. A repo deleted on
-  # GitHub is NOT deleted here, so its last backup survives on Drive.
-  rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
-    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+  # Divergence / zero-ref guard, evaluated against the refs currently
+  # stored on Drive BEFORE overwriting the mirror:
+  #  - zero upstream refs while Drive holds refs: snapshot, then SKIP the
+  #    mirror sync so an emptied repo cannot wipe its own backup.
+  #  - a Drive ref missing upstream, or changed non-fast-forward:
+  #    snapshot first, then sync (the mirror follows upstream, but the
+  #    previous state remains recoverable under .snapshots/).
+  list_local_refs "$dest" "$local_refs"
+  list_remote_refs "$repo" "$remote_refs"
+  if [[ ! -s "$local_refs" && -s "$remote_refs" ]]; then
+    echo "warning: upstream has zero refs while Drive holds a backup; preserving it"
+    snapshot_current "$repo" || return 1
+    skip_mirror=1
+  else
+    while IFS=' ' read -r ref old_hash; do
+      case "$ref" in
+        refs/pull/*) continue ;;
+      esac
+      new_hash="$(awk -v r="$ref" '$1 == r {v = $2} END {print v}' "$local_refs")"
+      if [[ -z "$new_hash" ]]; then
+        diverged=1
+        break
+      fi
+      if [[ "$new_hash" != "$old_hash" ]] &&
+        ! git -C "$dest" merge-base --is-ancestor "$old_hash" "$new_hash" >/dev/null 2>&1; then
+        diverged=1
+        break
+      fi
+    done <"$remote_refs"
+    if [[ "$diverged" -eq 1 ]]; then
+      snapshot_current "$repo" || return 1
+    fi
+  fi
+
+  # rclone sync uploads only what changed since last run. A repo that has
+  # disappeared from the GitHub listing is never visited, so its last
+  # backup on Drive survives untouched (see the orphan check below).
+  if [[ "$skip_mirror" -eq 0 ]]; then
+    rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
+      --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+  fi
 
   # Browsable source snapshot: a zip of the default branch's working tree
   # (git archive of HEAD; export-ignore files excluded, LFS files remain
@@ -140,6 +265,37 @@ for ((i = 0; i < total; i++)); do
     failures=$((failures + 1))
   fi
 done
+
+# --- orphan check (count only, names never printed) -------------------------
+# A mirror on Drive whose repo is absent from the current GitHub listing
+# (deleted, renamed, transferred, or token lost access) is left untouched
+# as a frozen last backup. This reports how many exist so growth of
+# orphaned storage is visible in the (public) log without naming any repo.
+existing=0
+orphans=0
+while IFS= read -r owner; do
+  [[ -n "$owner" ]] || continue
+  while IFS= read -r d; do
+    case "$d" in
+      *.git) ;;
+      *) continue ;;
+    esac
+    existing=$((existing + 1))
+    key="${owner}/${d%.git}"
+    found=0
+    for e in "${ENTRIES[@]}"; do
+      IFS=$'\t' read -r _ip rp <<<"$e"
+      if [[ "$rp" == "$key" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "$found" -eq 0 ]]; then
+      orphans=$((orphans + 1))
+    fi
+  done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}/${owner}" 2>/dev/null | awk '{print $NF}')
+done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}" 2>/dev/null | awk '{print $NF}' | grep -v '^\.snapshots$')
+echo "Drive orphan check: ${existing} mirror folder(s) on Drive, ${orphans} orphaned (not in current GitHub listing; left untouched)."
 
 if [[ $failures -gt 0 ]]; then
   echo "Finished with ${failures} failure(s)." >&2

@@ -30,6 +30,13 @@ fetch() {
 }
 
 fetch repo.json "repos/${REPO}" '{}'
+# Core-endpoint guard: if even the basic repo fetch failed (auth/network
+# outage), abort instead of syncing a folder of [] fallbacks over the
+# last good metadata snapshot on Drive.
+if [[ "$(cat "$OUT/repo.json")" == "{}" ]]; then
+  echo "metadata: core repo fetch failed for ${REPO}; aborting to preserve last good snapshot" >&2
+  exit 1
+fi
 fetch labels.json "repos/${REPO}/labels?per_page=100" '[]'
 fetch milestones.json "repos/${REPO}/milestones?state=all&per_page=100" '[]'
 fetch issues.json "repos/${REPO}/issues?state=all&per_page=100" '[]'
