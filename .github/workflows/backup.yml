@@ -1,0 +1,46 @@
+name: Backup GitHub repos to Google Drive
+
+# The workflow code lives in a PUBLIC repo on purpose:
+# GitHub gives public repos unlimited minutes on standard GitHub-hosted
+# runners. Private code is never committed here, never uploaded as an
+# artifact, and never printed to logs -- it is only cloned inside the
+# ephemeral runner and pushed straight to Google Drive.
+on:
+  schedule:
+    # Weekly, Sunday 02:17 UTC (odd minute avoids the top-of-hour rush)
+    - cron: "17 2 * * 0"
+  workflow_dispatch:
+
+# Least privilege for the built-in GITHUB_TOKEN. Our real access to your
+# private repos comes from the BACKUP_GITHUB_TOKEN secret, not this token.
+permissions:
+  contents: read
+
+# Never run two backups at once.
+concurrency:
+  group: github-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      # Secrets (Settings -> Secrets and variables -> Actions)
+      GH_TOKEN: ${{ secrets.BACKUP_GITHUB_TOKEN }}
+      RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+      # Optional repo variables (Settings -> Secrets and variables -> Actions -> Variables)
+      DRIVE_REMOTE: ${{ vars.DRIVE_REMOTE }}
+      DRIVE_ROOT: ${{ vars.DRIVE_ROOT }}
+      REPO_AFFILIATION: ${{ vars.REPO_AFFILIATION }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+          rclone version
+
+      - name: Mirror all repos to Google Drive
+        run: ./scripts/backup.sh
