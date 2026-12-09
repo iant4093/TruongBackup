@@ -27,7 +27,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 **Complete mirrors**
 
 - Bare `git clone --mirror` backups: every branch, tag, and commit, plus Git LFS objects where present.
-- Private repositories included — enumeration uses the token's full repo visibility, not just public listings.
+- Private repositories included — enumeration uses the token's full repo visibility, not just public listings. Because workflow logs are public, private repositories appear there only as `private repository N` placeholders; per-repo tool output is captured and never printed on success.
 - Weekly schedule (Sundays 02:17 UTC) with manual dispatch from the Actions tab.
 - Incremental `rclone sync` uploads: only new and changed objects cross the network each week.
 - Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives.

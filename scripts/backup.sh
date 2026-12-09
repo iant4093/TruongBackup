@@ -39,35 +39,32 @@ AUTH_HEADER="Authorization: Basic ${_b64}"
 unset _b64
 
 # --- list every repo (including private ones the token can access) ----------
+# Entries are "<private-flag><TAB><full_name>". The flag exists so private
+# repo names are NEVER printed: this workflow's log is public, so a private
+# repo appears only as a "private repository N" placeholder.
 # (plain while-read instead of mapfile, so this also works on macOS bash 3.2)
-REPOS=()
-while IFS= read -r repo; do
-  [[ -n "$repo" ]] && REPOS+=("$repo")
+ENTRIES=()
+while IFS=$'\t' read -r is_private repo; do
+  [[ -n "$repo" ]] && ENTRIES+=("${is_private}"$'\t'"${repo}")
 done < <(
   gh api --paginate \
     "user/repos?affiliation=${REPO_AFFILIATION}&visibility=all&per_page=100" \
-    --jq '.[].full_name'
+    --jq '.[] | [.private, .full_name] | @tsv'
 )
 
-if [[ ${#REPOS[@]} -eq 0 ]]; then
+if [[ ${#ENTRIES[@]} -eq 0 ]]; then
   echo "ERROR: no repos found. Check the token scopes / affiliation." >&2
   exit 1
 fi
-echo "Found ${#REPOS[@]} repositories; backing up to ${DRIVE_REMOTE}:${DRIVE_ROOT}"
+total=${#ENTRIES[@]}
+echo "Found ${total} repositories; backing up to ${DRIVE_REMOTE}:${DRIVE_ROOT}"
 
-failures=0
-for repo in "${REPOS[@]}"; do
-  # Defensive: full_name must look like owner/repo (no path traversal, no surprises)
-  if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    echo "SKIP malformed repo name: $repo" >&2
-    failures=$((failures + 1))
-    continue
-  fi
-
-  dest="$WORK_DIR/mirrors/${repo}.git"
-  mkdir -p "$(dirname "$dest")"
-  echo "==> $repo"
-
+# Clone + sync one repo with ALL tool output captured to a per-repo log file.
+# On success that log is discarded (the public log shows only the label).
+# On failure a sanitized tail is printed instead: the full name, the bare
+# repo name, and the auth header are replaced before anything is shown.
+backup_one() {
+  local repo="$1" dest="$2"
   if [[ -d "$dest" ]]; then
     # Reused local checkout (when run on your own machine): update in place.
     git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" fetch --prune origin
@@ -78,16 +75,45 @@ for repo in "${REPOS[@]}"; do
 
   # LFS objects live outside a plain mirror clone; fetch them if present.
   # Soft-fail: most repos have no LFS, and we still want the git history.
-  git -C "$dest" lfs fetch --all >/dev/null 2>&1 || true
+  git -C "$dest" lfs fetch --all || true
 
   # Belt-and-braces: the remote URL stored in the backup must be token-free.
   git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
 
   # rclone sync uploads only what changed since last week. A repo deleted on
   # GitHub is NOT deleted here, so its last backup survives on Drive.
-  if ! rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
-      --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3; then
-    echo "FAILED: $repo" >&2
+  rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
+    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3
+}
+
+failures=0
+for ((i = 0; i < total; i++)); do
+  IFS=$'\t' read -r is_private repo <<<"${ENTRIES[i]}"
+  n=$((i + 1))
+
+  # Defensive: full_name must look like owner/repo (no path traversal).
+  if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "SKIP malformed entry ${n}/${total}" >&2
+    failures=$((failures + 1))
+    continue
+  fi
+
+  if [[ "$is_private" == "true" ]]; then
+    label="private repository ${n}"
+  else
+    label="$repo"
+  fi
+  bare="${repo##*/}"
+  dest="$WORK_DIR/mirrors/${repo}.git"
+  mkdir -p "$(dirname "$dest")" "$WORK_DIR/logs"
+  log_file="$WORK_DIR/logs/${n}.log"
+
+  if backup_one "$repo" "$dest" >"$log_file" 2>&1; then
+    echo "done [${n}/${total}] ${label}"
+  else
+    echo "FAILED [${n}/${total}] ${label}" >&2
+    sed -e "s|${repo}|${label}|g" -e "s|${bare}|${label}|g" \
+      -e "s|${AUTH_HEADER}|<redacted>|g" "$log_file" | tail -20 >&2
     failures=$((failures + 1))
   fi
 done
@@ -96,4 +122,4 @@ if [[ $failures -gt 0 ]]; then
   echo "Finished with ${failures} failure(s)." >&2
   exit 1
 fi
-echo "Backup complete: all ${#REPOS[@]} repositories synced."
+echo "Backup complete: all ${total} repositories synced."
