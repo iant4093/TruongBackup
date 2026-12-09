@@ -64,12 +64,17 @@ if [[ -s "$reviews_tmp" ]]; then
 fi
 rm -f "$reviews_tmp"
 
-# Release asset binaries (the JSON above only carries their URLs).
-for tag in $(jq -r '.[].tag_name // empty' "$OUT/releases.json" 2>/dev/null || true); do
-  mkdir -p "$OUT/release-assets/$tag"
-  gh release download "$tag" --repo "$REPO" \
-    --dir "$OUT/release-assets/$tag" >/dev/null 2>&1 || true
-done
+# Latest release's asset binaries only. releases.json above carries
+# metadata for every release, but downloading every historical asset on
+# each run would grow storage without bound. "Latest" follows GitHub
+# semantics: the newest non-prerelease, non-draft release. Asset folders
+# from older releases are pruned by the rclone sync of this directory.
+latest_tag="$(jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' "$OUT/releases.json" 2>/dev/null || true)"
+if [[ -n "$latest_tag" ]]; then
+  mkdir -p "$OUT/release-assets/$latest_tag"
+  gh release download "$latest_tag" --repo "$REPO" \
+    --dir "$OUT/release-assets/$latest_tag" >/dev/null 2>&1 || true
+fi
 
 # Wiki: a separate <repo>.wiki.git mirror, only when the wiki is enabled.
 if [[ "$(jq -r '.has_wiki // false' "$OUT/repo.json" 2>/dev/null || true)" == "true" ]]; then

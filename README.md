@@ -32,7 +32,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 - Incremental `rclone sync` uploads: only new and changed objects cross the network each week.
 - Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives.
 - A browsable `<repo>.src.zip` snapshot of the default branch's working tree sits next to every mirror — unzip for plain source files, no git required.
-- A `<repo>-metadata/` snapshot exports what git cannot contain: issues, pull requests with reviews and comments, releases with their asset binaries, labels, milestones, collaborators, rulesets and default-branch protection, a recent Actions runs list, security alerts where the token permits, and a mirror of the wiki when one is enabled.
+- A `<repo>-metadata/` snapshot exports what git cannot contain: issues, pull requests with reviews and comments, releases (metadata for all; asset binaries for the latest release only, to bound storage), labels, milestones, collaborators, rulesets and default-branch protection, a recent Actions runs list, security alerts where the token permits, and a mirror of the wiki when one is enabled.
 
 **Safe by design**
 
