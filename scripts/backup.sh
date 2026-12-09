@@ -16,6 +16,9 @@ IFS=$'\n\t'
 DRIVE_REMOTE="${DRIVE_REMOTE:-gdrive}"
 DRIVE_ROOT="${DRIVE_ROOT:-Github Backups}"
 REPO_AFFILIATION="${REPO_AFFILIATION:-owner}"
+# Exported so scripts/metadata.sh can verify existing Drive release assets
+# instead of re-downloading them on every hourly run.
+export DRIVE_REMOTE DRIVE_ROOT
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -123,18 +126,24 @@ list_remote_refs() {
 # (mirror + metadata JSONs + source zip; release-asset binaries excluded —
 # they are latest-only by policy and re-downloadable from the release).
 # Prunes to the newest 3 snapshots for that repo.
+# Scope "all" (default) copies mirror+metadata+zip; scope "metadata"
+# copies only the metadata JSONs (used when only API data diverged, by
+# which point the mirror on Drive is already the new one).
 snapshot_current() {
   local repo="$1"
+  local scope="${2:-all}"
   local bare="${repo##*/}"
   local root="${DRIVE_REMOTE}:${DRIVE_ROOT}"
   local snap="${root}/.snapshots/${repo}/${RUN_TS}"
-  echo "snapshot: upstream history diverged or was emptied; preserving current Drive backup under .snapshots/${repo}/${RUN_TS}"
-  rclone copy "${root}/${repo}.git" "${snap}/mirror" || return 1
+  echo "snapshot: upstream diverged or was emptied; preserving current Drive backup under .snapshots/${repo}/${RUN_TS}"
+  if [[ "$scope" != "metadata" ]]; then
+    rclone copy "${root}/${repo}.git" "${snap}/mirror" || return 1
+  fi
   if rclone lsl "${root}/${repo}-metadata/repo.json" >/dev/null 2>&1; then
     rclone copy "${root}/${repo}-metadata" "${snap}/metadata" \
       --exclude "release-assets/**" || true
   fi
-  if rclone lsl "${root}/${repo}.src.zip" >/dev/null 2>&1; then
+  if [[ "$scope" != "metadata" ]] && rclone lsl "${root}/${repo}.src.zip" >/dev/null 2>&1; then
     rclone copyto "${root}/${repo}.src.zip" "${snap}/${bare}.src.zip" || true
   fi
   local names count oldest
@@ -156,6 +165,7 @@ backup_one() {
   local repo="$1" dest="$2"
   local local_refs="$WORK_DIR/current.refs" remote_refs="$WORK_DIR/remote.refs"
   local skip_mirror=0 diverged=0 ref old_hash new_hash
+  local meta_diverged=0 remote_latest="" local_latest="" remote_meta="" missing="" asset_files=()
   if [[ -d "$dest" ]]; then
     # Reused local checkout (when run on your own machine): update in place.
     git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" fetch --prune origin
@@ -220,6 +230,9 @@ backup_one() {
     zip_tmp="$WORK_DIR/zips/${repo}.zip"
     mkdir -p "$(dirname "$zip_tmp")"
     git -C "$dest" archive --format=zip --output="$zip_tmp" HEAD || return 1
+    # Replace any LFS pointer entries with the real objects from the
+    # mirror's LFS store so the zip is genuinely browsable/runnable.
+    python3 "$SCRIPT_DIR/scripts/expand_lfs_zip.py" "$zip_tmp" "$dest/lfs/objects" || return 1
     rclone copyto "$zip_tmp" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.src.zip" || return 1
   fi
 
@@ -230,8 +243,48 @@ backup_one() {
   meta_dir="$WORK_DIR/metadata/${repo}"
   mkdir -p "$(dirname "$meta_dir")"
   "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
+
+  # Metadata-divergence guard: the git-ref snapshot above cannot see
+  # API-only deletions. If an issue/PR present in Drive's last metadata
+  # snapshot is gone from the fresh export, or the latest stable release
+  # changed/vanished, snapshot the OLD metadata JSONs before syncing.
+  meta_diverged=0
+  for kind in issues pulls; do
+    remote_meta="$WORK_DIR/remote-$kind.json"
+    if rclone cat "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/$kind.json" \
+      >"$remote_meta" 2>/dev/null && [[ -s "$remote_meta" && -f "$meta_dir/$kind.json" ]]; then
+      missing="$(jq -r '.[].number' "$remote_meta" 2>/dev/null | while IFS= read -r num; do
+        jq -e --argjson n "$num" 'map(.number) | index($n) == null' "$meta_dir/$kind.json" >/dev/null 2>&1 && echo x
+      done | wc -l | tr -d ' ')"
+      if [[ "$missing" -gt 0 ]]; then
+        meta_diverged=1
+      fi
+    fi
+  done
+  remote_latest="$(rclone cat "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/releases.json" 2>/dev/null \
+    | jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' 2>/dev/null || true)"
+  local_latest="$(jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' "$meta_dir/releases.json" 2>/dev/null || true)"
+  if [[ -n "$remote_latest" && "$remote_latest" != "$local_latest" ]]; then
+    meta_diverged=1
+  fi
+  if [[ "$meta_diverged" -eq 1 ]]; then
+    snapshot_current "$repo" metadata || return 1
+  fi
+
+  # Sync metadata JSON/wiki with release assets EXCLUDED, then sync the
+  # assets separately ONLY if this run actually downloaded files. When
+  # metadata.sh skipped the download (Drive copy already complete), the
+  # local release-assets dir is empty/absent — syncing it wholesale would
+  # delete the good Drive copies, so it must not run in that case.
   rclone sync "$meta_dir" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata" \
-    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+    --create-empty-src-dirs --exclude "release-assets/**" \
+    --transfers 8 --checkers 8 --retries 3 || return 1
+  asset_files=("$meta_dir"/release-assets/*/*)
+  if [[ -e "${asset_files[0]}" ]]; then
+    rclone sync "$meta_dir/release-assets" \
+      "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/release-assets" \
+      --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+  fi
 }
 
 failures=0

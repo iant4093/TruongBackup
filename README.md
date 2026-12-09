@@ -40,7 +40,8 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 - Credentials live exclusively in encrypted Actions secrets; the built-in `GITHUB_TOKEN` is scoped to `contents: read` and is never used to reach private repos.
 - Git authentication travels in an HTTP header rather than a credential URL, and every mirror's remote is reset to a clean `https://github.com/...` URL before upload, so no token can be backed up inside a `.git/config`.
 - A concurrency guard prevents overlapping runs, and jobs are capped at six hours.
-- A history-divergence guard snapshots the previous Drive mirror, metadata, and source zip into `.snapshots/<repo>/<timestamp>/` before sync when upstream deletes a branch/tag or force-pushes (ordinary fast-forward pushes trigger nothing); an emptied repo's mirror sync is skipped entirely so its last backup cannot be wiped. The newest three snapshots per repo are kept, bounding snapshot storage to roughly three times the mirror+zip+metadata size of any repeatedly rewritten repo.
+- Failed runs open a single generic `Backup failed` issue (run link only — no repo names or credentials) that auto-closes on the next success; an optional `HEALTHCHECK_URL` secret enables an external dead-man's-switch ping on every run outcome.
+- A history-divergence guard snapshots the previous Drive mirror, metadata, and source zip into `.snapshots/<repo>/<timestamp>/` before sync when upstream deletes a branch/tag or force-pushes (ordinary fast-forward pushes trigger nothing); an emptied repo's mirror sync is skipped entirely so its last backup cannot be wiped. Deletions visible only via the API (an issue/PR removed upstream, or the latest stable release changing/vanishing) likewise snapshot the previous metadata JSONs before sync. The newest three snapshots per repo are kept, bounding snapshot storage to roughly three times the mirror+zip+metadata size of any repeatedly rewritten repo.
 - An optional rclone `crypt` remote encrypts file names and contents before they reach Drive.
 
 **Recoverable**
@@ -86,6 +87,7 @@ Google Drive/Github Backups/
 │   └── dependabot.yml         Weekly GitHub Actions updates
 ├── scripts/backup.sh          Mirror enumeration, cloning, sanitize, zip, and sync
 ├── scripts/metadata.sh        Per-repo GitHub API metadata export (issues/PRs/releases/wiki)
+├── scripts/expand_lfs_zip.py  Replaces LFS pointer files in source zips with real objects
 ├── public/app-icon.svg        TruongTemplate dark-slate app icon
 ├── AGENTS.md                  Repo hygiene: README-only docs, local-only scratch
 ├── .gitignore                 OS junk, secrets, build outputs, local agent files

@@ -76,11 +76,26 @@ rm -f "$reviews_tmp"
 # each run would grow storage without bound. "Latest" follows GitHub
 # semantics: the newest non-prerelease, non-draft release. Asset folders
 # from older releases are pruned by the rclone sync of this directory.
+# When DRIVE_REMOTE/DRIVE_ROOT are exported (by backup.sh), the existing
+# Drive copy for that exact tag is verified by name+size first and the
+# (potentially multi-GB) download is skipped when already complete.
 latest_tag="$(jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' "$OUT/releases.json" 2>/dev/null || true)"
 if [[ -n "$latest_tag" ]]; then
   mkdir -p "$OUT/release-assets/$latest_tag"
-  gh release download "$latest_tag" --repo "$REPO" \
-    --dir "$OUT/release-assets/$latest_tag" >/dev/null 2>&1 || true
+  skip_download=0
+  if [[ -n "${DRIVE_REMOTE:-}" && -n "${DRIVE_ROOT:-}" ]]; then
+    remote_assets="${DRIVE_REMOTE}:${DRIVE_ROOT}/${REPO}-metadata/release-assets/${latest_tag}"
+    expected="$(jq -c --arg t "$latest_tag" 'map(select(.tag_name == $t)) | first | .assets | map({name: .name, size: .size}) | sort_by(.name)' "$OUT/releases.json" 2>/dev/null || true)"
+    actual="$(rclone lsjson "$remote_assets" 2>/dev/null | jq -c 'map(select(.IsDir == false) | {name: .Name, size: .Size}) | sort_by(.name)' 2>/dev/null || true)"
+    if [[ -n "$expected" && "$expected" != "[]" && "$expected" == "$actual" ]]; then
+      skip_download=1
+      echo "latest release assets already complete on Drive for ${latest_tag}; skipping download"
+    fi
+  fi
+  if [[ "$skip_download" -eq 0 ]]; then
+    gh release download "$latest_tag" --repo "$REPO" \
+      --dir "$OUT/release-assets/$latest_tag" >/dev/null 2>&1 || true
+  fi
 fi
 
 # Wiki: a separate <repo>.wiki.git mirror, only when the wiki is enabled.
