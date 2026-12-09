@@ -36,7 +36,10 @@ fi
 export GIT_TERMINAL_PROMPT=0
 _b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | tr -d '\n' | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
 AUTH_HEADER="Authorization: Basic ${_b64}"
+export AUTH_HEADER
 unset _b64
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # --- list every repo (including private ones the token can access) ----------
 # Entries are "<private-flag><TAB><full_name>". The flag exists so private
@@ -83,7 +86,27 @@ backup_one() {
   # rclone sync uploads only what changed since last week. A repo deleted on
   # GitHub is NOT deleted here, so its last backup survives on Drive.
   rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
-    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3
+    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+
+  # Browsable source snapshot: a zip of the default branch's working tree
+  # (git archive of HEAD; export-ignore files excluded, LFS files remain
+  # pointer files). Sits next to the mirror as <repo>.src.zip.
+  if git -C "$dest" rev-parse --verify HEAD >/dev/null 2>&1; then
+    zip_tmp="$WORK_DIR/zips/${repo}.zip"
+    mkdir -p "$(dirname "$zip_tmp")"
+    git -C "$dest" archive --format=zip --output="$zip_tmp" HEAD || return 1
+    rclone copyto "$zip_tmp" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.src.zip" || return 1
+  fi
+
+  # API metadata the mirror cannot contain: issues, PRs/reviews/comments,
+  # releases (+asset binaries), labels, milestones, collaborators,
+  # rulesets/branch protection, wiki mirror, recent Actions runs, and
+  # security alerts where the token permits. See scripts/metadata.sh.
+  meta_dir="$WORK_DIR/metadata/${repo}"
+  mkdir -p "$(dirname "$meta_dir")"
+  "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
+  rclone sync "$meta_dir" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata" \
+    --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
 }
 
 failures=0

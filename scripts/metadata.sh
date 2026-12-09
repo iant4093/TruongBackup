@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Export one repo's GitHub API metadata (the data that lives outside git)
+# as JSON files, plus release asset binaries and a wiki mirror when enabled.
+#
+# Usage: metadata.sh <owner/repo> <output-dir>
+# Required env: GH_TOKEN (used by gh), AUTH_HEADER (git auth for the wiki)
+#
+# Soft-fail policy: an endpoint a token cannot read (e.g. security alerts
+# on a plan without them) writes its fallback ([] or {}) instead of
+# failing the whole backup. Downloads of release assets likewise skip
+# individual failures.
+set -euo pipefail
+IFS=$'\n\t'
+
+REPO="${1:?usage: metadata.sh <owner/repo> <output-dir>}"
+OUT="${2:?usage: metadata.sh <owner/repo> <output-dir>}"
+mkdir -p "$OUT/release-assets"
+
+# gh api --paginate prints one JSON value per page; jq -s 'add' merges
+# page arrays into a single array (and passes a lone object through).
+fetch() {
+  local file="$1" endpoint="$2" fallback="$3"
+  local tmp="$OUT/.tmp-$file"
+  if gh api --paginate "$endpoint" 2>/dev/null | jq -s 'add // []' >"$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+    mv "$tmp" "$OUT/$file"
+  else
+    rm -f "$tmp"
+    printf '%s\n' "$fallback" >"$OUT/$file"
+  fi
+}
+
+fetch repo.json "repos/${REPO}" '{}'
+fetch labels.json "repos/${REPO}/labels?per_page=100" '[]'
+fetch milestones.json "repos/${REPO}/milestones?state=all&per_page=100" '[]'
+fetch issues.json "repos/${REPO}/issues?state=all&per_page=100" '[]'
+fetch pulls.json "repos/${REPO}/pulls?state=all&per_page=100" '[]'
+fetch issue-comments.json "repos/${REPO}/issues/comments?per_page=100" '[]'
+fetch pull-comments.json "repos/${REPO}/pulls/comments?per_page=100" '[]'
+fetch releases.json "repos/${REPO}/releases?per_page=100" '[]'
+fetch collaborators.json "repos/${REPO}/collaborators?per_page=100" '[]'
+fetch rulesets.json "repos/${REPO}/rulesets?per_page=100" '[]'
+fetch actions-runs.json "repos/${REPO}/actions/runs?per_page=100" '{}'
+fetch dependabot-alerts.json "repos/${REPO}/dependabot/alerts?state=all&per_page=100" '[]'
+fetch code-scanning-alerts.json "repos/${REPO}/code-scanning/alerts?per_page=100" '[]'
+fetch secret-scanning-alerts.json "repos/${REPO}/secret-scanning/alerts?per_page=100" '[]'
+
+# Branch protection detail for the default branch ({} when unprotected).
+default_branch="$(jq -r '.default_branch // empty' "$OUT/repo.json" 2>/dev/null || true)"
+if [[ -n "$default_branch" ]]; then
+  fetch branch-protection.json "repos/${REPO}/branches/${default_branch}" '{}'
+else
+  printf '{}\n' >"$OUT/branch-protection.json"
+fi
+
+# Reviews (approval bodies/states) aggregated across every PR.
+printf '[]\n' >"$OUT/reviews.json"
+reviews_tmp="$(mktemp)"
+for num in $(jq -r '.[].number // empty' "$OUT/pulls.json" 2>/dev/null || true); do
+  gh api --paginate "repos/${REPO}/pulls/${num}/reviews?per_page=100" 2>/dev/null \
+    | jq -c '.[]' >>"$reviews_tmp" 2>/dev/null || true
+done
+if [[ -s "$reviews_tmp" ]]; then
+  jq -s '.' "$reviews_tmp" >"$OUT/reviews.json" 2>/dev/null || printf '[]\n' >"$OUT/reviews.json"
+fi
+rm -f "$reviews_tmp"
+
+# Release asset binaries (the JSON above only carries their URLs).
+for tag in $(jq -r '.[].tag_name // empty' "$OUT/releases.json" 2>/dev/null || true); do
+  mkdir -p "$OUT/release-assets/$tag"
+  gh release download "$tag" --repo "$REPO" \
+    --dir "$OUT/release-assets/$tag" >/dev/null 2>&1 || true
+done
+
+# Wiki: a separate <repo>.wiki.git mirror, only when the wiki is enabled.
+if [[ "$(jq -r '.has_wiki // false' "$OUT/repo.json" 2>/dev/null || true)" == "true" ]]; then
+  wiki_dest="$OUT/wiki.git"
+  rm -rf "$wiki_dest"
+  if git -c "http.extraHeader=${AUTH_HEADER:-}" clone --mirror \
+      "https://github.com/${REPO}.wiki.git" "$wiki_dest" >/dev/null 2>&1; then
+    # Keep the stored remote token-free, like the main mirror.
+    git -C "$wiki_dest" remote set-url origin "https://github.com/${REPO}.wiki.git"
+  else
+    rm -rf "$wiki_dest"
+  fi
+fi

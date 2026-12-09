@@ -31,6 +31,8 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 - Schedule every six hours (00:17 / 06:17 / 12:17 / 18:17 UTC) with manual dispatch from the Actions tab.
 - Incremental `rclone sync` uploads: only new and changed objects cross the network each week.
 - Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives.
+- A browsable `<repo>.src.zip` snapshot of the default branch's working tree sits next to every mirror — unzip for plain source files, no git required.
+- A `<repo>-metadata/` snapshot exports what git cannot contain: issues, pull requests with reviews and comments, releases with their asset binaries, labels, milestones, collaborators, rulesets and default-branch protection, a recent Actions runs list, security alerts where the token permits, and a mirror of the wiki when one is enabled.
 
 **Safe by design**
 
@@ -71,7 +73,7 @@ Google Drive/Github Backups/
 | Automation | GitHub Actions on `ubuntu-latest`, cron every six hours plus manual dispatch, Dependabot for Actions updates |
 | Enumeration | GitHub REST API via `gh api --paginate` (`user/repos`, all visibilities) |
 | Mirroring | `git clone --mirror` / `git fetch --prune`, `git lfs fetch --all` |
-| Transfer | rclone `sync` to Google Drive (`gdrive` remote, optional `crypt` layer) |
+| Transfer | rclone `sync`/`copyto` to Google Drive (`gdrive` remote, optional `crypt` layer); GitHub REST API metadata snapshots via `gh api` |
 | Credentials | Encrypted repository secrets only — a read-only repo token and an rclone OAuth config |
 
 ## Repository layout
@@ -81,7 +83,8 @@ Google Drive/Github Backups/
 ├── .github/
 │   ├── workflows/backup.yml   Scheduled GitHub → Drive backup workflow
 │   └── dependabot.yml         Weekly GitHub Actions updates
-├── scripts/backup.sh          Mirror enumeration, cloning, sanitize, and sync
+├── scripts/backup.sh          Mirror enumeration, cloning, sanitize, zip, and sync
+├── scripts/metadata.sh        Per-repo GitHub API metadata export (issues/PRs/releases/wiki)
 ├── public/app-icon.svg        TruongTemplate dark-slate app icon
 ├── AGENTS.md                  Repo hygiene: README-only docs, local-only scratch
 ├── .gitignore                 OS junk, secrets, build outputs, local agent files
