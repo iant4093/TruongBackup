@@ -166,6 +166,7 @@ backup_one() {
   local local_refs="$WORK_DIR/current.refs" remote_refs="$WORK_DIR/remote.refs"
   local skip_mirror=0 diverged=0 ref old_hash new_hash
   local meta_diverged=0 remote_latest="" local_latest="" remote_meta="" missing="" asset_files=()
+  local spec="" kind="" key=""
   if [[ -d "$dest" ]]; then
     # Reused local checkout (when run on your own machine): update in place.
     git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" fetch --prune origin
@@ -245,16 +246,18 @@ backup_one() {
   "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
 
   # Metadata-divergence guard: the git-ref snapshot above cannot see
-  # API-only deletions. If an issue/PR present in Drive's last metadata
-  # snapshot is gone from the fresh export, or the latest stable release
-  # changed/vanished, snapshot the OLD metadata JSONs before syncing.
+  # API-only deletions. If an issue/PR/comment present in Drive's last
+  # metadata snapshot is gone from the fresh export, or the latest stable
+  # release changed/vanished, snapshot the OLD metadata JSONs before sync.
   meta_diverged=0
-  for kind in issues pulls; do
+  for spec in "issues:number" "pulls:number" "issue-comments:id" "pull-comments:id"; do
+    kind="${spec%%:*}"
+    key="${spec##*:}"
     remote_meta="$WORK_DIR/remote-$kind.json"
     if rclone cat "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/$kind.json" \
       >"$remote_meta" 2>/dev/null && [[ -s "$remote_meta" && -f "$meta_dir/$kind.json" ]]; then
-      missing="$(jq -r '.[].number' "$remote_meta" 2>/dev/null | while IFS= read -r num; do
-        jq -e --argjson n "$num" 'map(.number) | index($n) == null' "$meta_dir/$kind.json" >/dev/null 2>&1 && echo x
+      missing="$(jq -r ".[].${key}" "$remote_meta" 2>/dev/null | while IFS= read -r num; do
+        jq -e --argjson n "$num" --arg k "$key" 'map(.[$k]) | index($n) == null' "$meta_dir/$kind.json" >/dev/null 2>&1 && echo x
       done | wc -l | tr -d ' ')"
       if [[ "$missing" -gt 0 ]]; then
         meta_diverged=1
