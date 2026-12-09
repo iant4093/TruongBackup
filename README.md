@@ -8,7 +8,7 @@ Automated mirror backups of every GitHub repository — public and private — t
 
 [Build status](https://github.com/iant4093/TruongBackup/actions) · [Scheduled backups](https://github.com/iant4093/TruongBackup/actions/workflows/backup.yml) · [Report an issue](https://github.com/iant4093/TruongBackup/issues)
 
-![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-every%206%20hours-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-hourly-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
 ![Google Drive](https://img.shields.io/badge/Google%20Drive-Github%20Backups-34A853?style=for-the-badge&logo=googledrive&logoColor=white)
 ![rclone](https://img.shields.io/badge/rclone-sync-lightgrey?style=for-the-badge)
 ![Platforms](https://img.shields.io/badge/runners-ubuntu--latest-555555?style=for-the-badge)
@@ -18,7 +18,7 @@ Automated mirror backups of every GitHub repository — public and private — t
 
 ---
 
-TruongBackup keeps a complete bare mirror of every repository the backup token can access — all branches, tags, and history — in the `Github Backups` folder on Google Drive. Backups run every six hours on GitHub-hosted runners and upload only what changed since the previous run, so each repo on Drive is always one working `git clone` away from a full restore.
+TruongBackup keeps a complete bare mirror of every repository the backup token can access — all branches, tags, and history — in the `Github Backups` folder on Google Drive. Backups run hourly on GitHub-hosted runners and upload only what changed since the previous run, so each repo on Drive is always one working `git clone` away from a full restore.
 
 The orchestrator repo is public on purpose: public repositories receive unlimited minutes on standard GitHub-hosted runners, so recurring backups never consume the free private-repo allowance. Public means the *workflow code* is visible — private code is cloned inside an ephemeral runner, transferred directly to Drive, and never committed, published as an artifact, or written to logs.
 
@@ -28,7 +28,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 
 - Bare `git clone --mirror` backups: every branch, tag, and commit, plus Git LFS objects where present.
 - Private repositories included — enumeration uses the token's full repo visibility, not just public listings. Because workflow logs are public, private repositories appear there only as `private repository N` placeholders; per-repo tool output is captured and never printed on success.
-- Schedule every six hours (00:17 / 06:17 / 12:17 / 18:17 UTC) with manual dispatch from the Actions tab.
+- Hourly schedule (at minute 17 every hour, UTC) with manual dispatch from the Actions tab.
 - Incremental `rclone sync` uploads: only new and changed objects cross the network each week.
 - Repositories deleted or renamed on GitHub are retained on Drive, so the last good backup survives.
 - A browsable `<repo>.src.zip` snapshot of the default branch's working tree sits next to every mirror — unzip for plain source files, no git required.
@@ -70,7 +70,7 @@ Google Drive/Github Backups/
 
 | Area | Technologies |
 |---|---|
-| Automation | GitHub Actions on `ubuntu-latest`, cron every six hours plus manual dispatch, Dependabot for Actions updates |
+| Automation | GitHub Actions on `ubuntu-latest`, hourly cron plus manual dispatch, Dependabot for Actions updates |
 | Enumeration | GitHub REST API via `gh api --paginate` (`user/repos`, all visibilities) |
 | Mirroring | `git clone --mirror` / `git fetch --prune`, `git lfs fetch --all` |
 | Transfer | rclone `sync`/`copyto` to Google Drive (`gdrive` remote, optional `crypt` layer); GitHub REST API metadata snapshots via `gh api` |

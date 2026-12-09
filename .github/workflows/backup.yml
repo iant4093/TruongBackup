@@ -7,10 +7,10 @@ name: Backup GitHub repos to Google Drive
 # ephemeral runner and pushed straight to Google Drive.
 on:
   schedule:
-    # Every 6 hours at minute 17 UTC (00:17/06:17/12:17/18:17): public
-    # repos get unlimited standard-runner minutes, and each run only
+    # Hourly at minute 17 UTC: public repos get unlimited standard-runner
+    # minutes, a run takes ~11 minutes at current scale, and each run only
     # uploads the incremental change to Drive.
-    - cron: "17 */6 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 # Least privilege for the built-in GITHUB_TOKEN. Our real access to your
