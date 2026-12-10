@@ -33,6 +33,10 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    # issues: write lets the alert steps post as github-actions[bot].
+    permissions:
+      contents: read
+      issues: write
     env:
       # Secrets (Settings -> Secrets and variables -> Actions)
       GH_TOKEN: ${{ secrets.BACKUP_GITHUB_TOKEN }}
@@ -55,11 +59,14 @@ jobs:
 
       # Failure visibility without leaking anything: a generic public
       # "Backup failed" issue (run URL only — no repo names, no tokens),
+      # opened by github-actions[bot] with the built-in token (an issue
+      # opened with the owner's own token never notifies the owner),
       # de-duplicated while open, plus an optional dead-man's-switch ping
       # if the HEALTHCHECK_URL secret is set.
       - name: Alert on failure
         if: failure()
         env:
+          GH_TOKEN: ${{ github.token }}
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
         run: |
           existing="$(gh issue list --repo "${{ github.repository }}" --state open --search "Backup failed in:title" --json number --jq '.[0].number' 2>/dev/null || true)"
@@ -75,6 +82,7 @@ jobs:
       - name: Close failure alerts and ping healthcheck
         if: success()
         env:
+          GH_TOKEN: ${{ github.token }}
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
         run: |
           for n in $(gh issue list --repo "${{ github.repository }}" --state open --search "Backup failed in:title" --json number --jq '.[].number' 2>/dev/null || true); do
@@ -113,6 +121,14 @@ jobs:
           if [[ "$secs" -eq 0 ]]; then secs=3600; fi
           echo "Next backup starts in ${secs}s"
           sleep "$secs"
+
+      # GitHub disables a public repo's scheduled workflow after 60 days
+      # without repository activity, which would also stop this chain.
+      # Re-enabling an already enabled workflow is harmless and keeps it on.
+      - name: Keep this workflow enabled
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/backup.yml/enable" || \
+            echo "::warning::Could not refresh the workflow's enabled state"
 
       - name: Start the next backup unless one is already waiting
         run: |

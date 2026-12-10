@@ -68,6 +68,26 @@ Google Drive/Github Backups/
 | Var    | `DRIVE_ROOT`          | Drive folder (default `Github Backups`)                                 |
 | Var    | `REPO_AFFILIATION`    | GitHub API affiliation filter (default `owner`)                         |
 
+## Restoring a repository
+
+Download the mirror with rclone, recreate the empty `refs` folders (git needs them, and they are missing when every ref is packed or when a folder is downloaded from the Drive website), then clone it:
+
+```bash
+rclone copy --create-empty-src-dirs "gdrive:Github Backups/<owner>/<repo>.git" ./<repo>.git
+mkdir -p ./<repo>.git/refs/heads ./<repo>.git/refs/tags
+git clone ./<repo>.git <repo>-work
+```
+
+To restore a pre-divergence copy from `.snapshots/<owner>/<repo>/<timestamp>/`:
+
+```bash
+rclone copy --create-empty-src-dirs "gdrive:Github Backups/.snapshots/<owner>/<repo>/<timestamp>/mirror" ./restored.git
+mkdir -p ./restored.git/refs/heads ./restored.git/refs/tags
+git clone ./restored.git <repo>-work
+```
+
+That snapshot's metadata JSONs are in its `metadata/` folder. For a repo that uses Git LFS, run `git lfs fetch --all` and `git lfs checkout` inside the clone to pull the large files from the restored mirror.
+
 ## Tech stack
 
 | Area | Technologies |
