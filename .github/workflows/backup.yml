@@ -13,6 +13,11 @@ on:
     # and each run only uploads the incremental change to Drive.
     - cron: "37 * * * *"
   workflow_dispatch:
+  # Merging a change to this file starts a run, which restarts the
+  # self-scheduling chain below.
+  push:
+    branches: [main]
+    paths: [".github/workflows/backup.yml"]
 
 # Least privilege for the built-in GITHUB_TOKEN. Our real access to your
 # private repos comes from the BACKUP_GITHUB_TOKEN secret, not this token.
@@ -79,3 +84,44 @@ jobs:
           if [[ -n "${HEALTHCHECK_URL:-}" ]]; then
             curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" >/dev/null || true
           fi
+
+  # GitHub's cron scheduler is best effort, and for this repo it has never
+  # fired: every run so far was started by hand, even after several cron
+  # changes. So each run also books the next one. This job waits until
+  # the next minute 37 UTC, then starts this workflow again through
+  # workflow_dispatch, which the built-in GITHUB_TOKEN is allowed to do.
+  # It runs after failed backups too. Cancelling a run stops the chain;
+  # any manual run, cron run or push to this file starts it again.
+  # The wait is free here because public repos get unlimited minutes.
+  # It runs inside the workflow's concurrency group, so a manual run
+  # started meanwhile waits for it (cancel this run to start it at once).
+  schedule-next:
+    needs: backup
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_MINUTE: "37"
+    steps:
+      - name: Wait for the next run slot
+        run: |
+          now=$(date -u +%s)
+          secs=$(( (10#$RUN_MINUTE * 60 - now % 3600 + 3600) % 3600 ))
+          if [[ "$secs" -eq 0 ]]; then secs=3600; fi
+          echo "Next backup starts in ${secs}s"
+          sleep "$secs"
+
+      - name: Start the next backup unless one is already waiting
+        run: |
+          waiting="$(gh api "repos/${{ github.repository }}/actions/workflows/backup.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.id != ${{ github.run_id }} and .status != "completed")] | length')"
+          if [[ "$waiting" -gt 0 ]]; then
+            echo "Another backup run is already queued or running, so it carries the schedule on."
+            exit 0
+          fi
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/backup.yml/dispatches" \
+            -f ref="${{ github.event.repository.default_branch }}"
+          echo "Started the next backup run."
