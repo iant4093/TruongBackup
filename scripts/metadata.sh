@@ -4,6 +4,7 @@
 #
 # Usage: metadata.sh <owner/repo> <output-dir>
 # Required env: GH_TOKEN (used by gh), AUTH_HEADER (git auth for the wiki)
+# Optional env: PREV_META_DIR, REUSE_REVIEWS (see the reviews section)
 #
 # Soft-fail policy: an endpoint a token cannot read (e.g. security alerts
 # on a plan without them) writes its fallback ([] or {}) instead of
@@ -64,15 +65,33 @@ else
   printf '{}\n' >"$OUT/branch-protection.json"
 fi
 
-# Reviews (approval bodies/states) aggregated across every PR.
+# Reviews (approval bodies/states) aggregated across every PR. That is one
+# request per PR, so the count grows with the repo's history. When the
+# caller says the repo is unchanged since a recent full export
+# (REUSE_REVIEWS=1, PREV_META_DIR holding that export), the reviews of
+# closed PRs whose updated_at is unchanged are copied from it instead;
+# open PRs are always fetched. A full refetch still happens at least daily.
 printf '[]\n' >"$OUT/reviews.json"
 reviews_tmp="$(mktemp)"
-for num in $(jq -r '.[].number // empty' "$OUT/pulls.json" 2>/dev/null || true); do
+reuse_nums='[]'
+prev="${PREV_META_DIR:-}"
+if [[ "${REUSE_REVIEWS:-0}" == "1" && -n "$prev" && -s "$prev/pulls.json" && -s "$prev/reviews.json" ]]; then
+  reuse_nums="$(jq -c --slurpfile old "$prev/pulls.json" '
+    (INDEX($old[0][]?; .number | tostring)) as $o
+    | [.[] | select(.state == "closed" and .updated_at != null
+        and ($o[.number | tostring].updated_at // "") == .updated_at) | .number]' \
+    "$OUT/pulls.json" 2>/dev/null || echo '[]')"
+  jq -c --argjson nums "$reuse_nums" '.[]
+    | select((.pull_request_url // "" | split("/") | last | tonumber?) as $n
+        | $n != null and ($nums | index($n)) != null)' \
+    "$prev/reviews.json" >>"$reviews_tmp" 2>/dev/null || true
+fi
+for num in $(jq -r --argjson nums "$reuse_nums" '.[].number // empty | select(. as $n | ($nums | index($n)) == null)' "$OUT/pulls.json" 2>/dev/null || true); do
   gh api --paginate "repos/${REPO}/pulls/${num}/reviews?per_page=100" 2>/dev/null \
     | jq -c '.[]' >>"$reviews_tmp" 2>/dev/null || true
 done
 if [[ -s "$reviews_tmp" ]]; then
-  jq -s '.' "$reviews_tmp" >"$OUT/reviews.json" 2>/dev/null || printf '[]\n' >"$OUT/reviews.json"
+  jq -s 'sort_by(.pull_request_url, .id)' "$reviews_tmp" >"$OUT/reviews.json" 2>/dev/null || printf '[]\n' >"$OUT/reviews.json"
 fi
 rm -f "$reviews_tmp"
 
