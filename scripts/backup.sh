@@ -122,6 +122,14 @@ list_remote_refs() {
   awk '{m[$1] = $2} END {for (k in m) print k" "m[k]}' "$tmp" | sort >"$out"
 }
 
+# True when the commit an old ref pointed at is still contained in some
+# current upstream ref, i.e. nothing would be lost by following upstream.
+still_reachable() {
+  local dest="$1" hash="$2" commit
+  commit="$(git -C "$dest" rev-parse -q --verify "${hash}^{commit}" 2>/dev/null)" || return 1
+  [[ -n "$(git -C "$dest" for-each-ref --count=1 --contains "$commit" 2>/dev/null)" ]]
+}
+
 # Copy the current Drive artifacts for one repo into a timestamped snapshot
 # (mirror + metadata JSONs + source zip; release-asset binaries excluded —
 # they are latest-only by policy and re-downloadable from the release).
@@ -175,9 +183,15 @@ backup_one() {
       "https://github.com/${repo}.git" "$dest"
   fi
 
-  # LFS objects live outside a plain mirror clone; fetch them if present.
-  # Soft-fail: most repos have no LFS, and we still want the git history.
-  git -C "$dest" lfs fetch --all || true
+  # LFS objects live outside a plain mirror clone. Seed them from the copy
+  # already on Drive so only new objects are downloaded from GitHub (a full
+  # LFS re-download every hour would use up the LFS bandwidth allowance).
+  # The auth header is scoped to github.com so it is never sent to the LFS
+  # storage host. A failure fails this repo's backup instead of hiding it;
+  # repos without LFS make this a no-op.
+  rclone copy "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git/lfs/objects" "$dest/lfs/objects" \
+    --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
+  git -C "$dest" -c "http.https://github.com/.extraHeader=${AUTH_HEADER}" lfs fetch --all
 
   # Belt-and-braces: the remote URL stored in the backup must be token-free.
   git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
@@ -186,9 +200,12 @@ backup_one() {
   # stored on Drive BEFORE overwriting the mirror:
   #  - zero upstream refs while Drive holds refs: snapshot, then SKIP the
   #    mirror sync so an emptied repo cannot wipe its own backup.
-  #  - a Drive ref missing upstream, or changed non-fast-forward:
+  #  - a Drive ref whose commit no longer exists in any upstream ref
+  #    (force-push, or an unmerged branch deleted), or a deleted tag:
   #    snapshot first, then sync (the mirror follows upstream, but the
-  #    previous state remains recoverable under .snapshots/).
+  #    previous state remains recoverable under .snapshots/). Deleting a
+  #    branch that was already merged loses nothing, so it takes no
+  #    snapshot and cannot push a real one out of the newest three.
   list_local_refs "$dest" "$local_refs"
   list_remote_refs "$repo" "$remote_refs"
   if [[ ! -s "$local_refs" && -s "$remote_refs" ]]; then
@@ -201,12 +218,14 @@ backup_one() {
         refs/pull/*) continue ;;
       esac
       new_hash="$(awk -v r="$ref" '$1 == r {v = $2} END {print v}' "$local_refs")"
-      if [[ -z "$new_hash" ]]; then
+      if [[ "$new_hash" == "$old_hash" ]]; then
+        continue
+      fi
+      if [[ -z "$new_hash" && "$ref" == refs/tags/* ]]; then
         diverged=1
         break
       fi
-      if [[ "$new_hash" != "$old_hash" ]] &&
-        ! git -C "$dest" merge-base --is-ancestor "$old_hash" "$new_hash" >/dev/null 2>&1; then
+      if ! still_reachable "$dest" "$old_hash"; then
         diverged=1
         break
       fi

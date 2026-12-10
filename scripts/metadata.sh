@@ -18,10 +18,13 @@ mkdir -p "$OUT/release-assets"
 
 # gh api --paginate prints one JSON value per page; jq -s 'add' merges
 # page arrays into a single array (and passes a lone object through).
+# Pass "single" as a 4th argument to read only the first (newest) page.
 fetch() {
-  local file="$1" endpoint="$2" fallback="$3"
+  local file="$1" endpoint="$2" fallback="$3" pages="${4:-all}"
   local tmp="$OUT/.tmp-$file"
-  if gh api --paginate "$endpoint" 2>/dev/null | jq -s 'add // []' >"$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+  local paginate=(--paginate)
+  [[ "$pages" == "single" ]] && paginate=()
+  if gh api ${paginate[@]+"${paginate[@]}"} "$endpoint" 2>/dev/null | jq -s 'add // []' >"$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
     mv "$tmp" "$OUT/$file"
   else
     rm -f "$tmp"
@@ -46,7 +49,9 @@ fetch pull-comments.json "repos/${REPO}/pulls/comments?per_page=100" '[]'
 fetch releases.json "repos/${REPO}/releases?per_page=100" '[]'
 fetch collaborators.json "repos/${REPO}/collaborators?per_page=100" '[]'
 fetch rulesets.json "repos/${REPO}/rulesets?per_page=100" '[]'
-fetch actions-runs.json "repos/${REPO}/actions/runs?per_page=100" '{}'
+# Newest 100 runs only: this endpoint returns an object, so merging pages
+# would keep just the last (oldest) page, and the run list grows forever.
+fetch actions-runs.json "repos/${REPO}/actions/runs?per_page=100" '{}' single
 fetch dependabot-alerts.json "repos/${REPO}/dependabot/alerts?state=all&per_page=100" '[]'
 fetch code-scanning-alerts.json "repos/${REPO}/code-scanning/alerts?per_page=100" '[]'
 fetch secret-scanning-alerts.json "repos/${REPO}/secret-scanning/alerts?per_page=100" '[]'
