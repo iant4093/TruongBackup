@@ -9,7 +9,7 @@ on:
   schedule:
     # Hourly at minute 37 UTC (off-peak minute: GitHub drops the most
     # scheduled runs at the start of the hour): public repos get unlimited
-    # standard-runner minutes, a run takes ~11 minutes at current scale,
+    # standard-runner minutes, a run takes a few minutes when little changed,
     # and each run only uploads the incremental change to Drive.
     - cron: "37 * * * *"
   workflow_dispatch:

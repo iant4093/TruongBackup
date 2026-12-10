@@ -122,6 +122,29 @@ list_remote_refs() {
   awk '{m[$1] = $2} END {for (k in m) print k" "m[k]}' "$tmp" | sort >"$out"
 }
 
+# Upstream git state for one repo in a single cheap request: the HEAD
+# symref plus every ref (peeled tag lines dropped), sorted. A mirror whose
+# state matches the one recorded after its last successful sync is
+# skipped entirely: no clone, no LFS scan, no upload, no zip rebuild.
+upstream_state() {
+  local repo="$1"
+  git -c "http.extraHeader=${AUTH_HEADER}" ls-remote --symref "https://github.com/${repo}.git" \
+    | awk -F'\t' '$2 == "HEAD" && $1 ~ /^ref: / {print "HEAD " substr($1, 6); next}
+                  $2 ~ /^refs\// && $2 !~ /\^\{\}$/ {print $2" "$1}' \
+    | LC_ALL=C sort
+}
+
+# A recorded state counts only for a day, so every mirror is still fully
+# refreshed and re-verified at least once every 24 hours.
+STATE_MAX_AGE=86400
+state_is_current() {
+  local recorded="$1" upstream="$2" checked
+  checked="$(head -1 "$recorded" | awk '$1 == "checked" {print $2}')"
+  [[ "$checked" =~ ^[0-9]+$ ]] || return 1
+  (( $(date -u +%s) - checked < STATE_MAX_AGE )) || return 1
+  tail -n +2 "$recorded" | cmp -s - "$upstream"
+}
+
 # True when the commit an old ref pointed at is still contained in some
 # current upstream ref, i.e. nothing would be lost by following upstream.
 still_reachable() {
@@ -175,85 +198,138 @@ backup_one() {
   local skip_mirror=0 diverged=0 ref old_hash new_hash
   local meta_diverged=0 remote_latest="" local_latest="" remote_meta="" missing="" asset_files=()
   local spec="" kind="" key=""
-  if [[ -d "$dest" ]]; then
-    # Reused local checkout (when run on your own machine): update in place.
-    git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" fetch --prune origin
-  else
-    git -c "http.extraHeader=${AUTH_HEADER}" clone --mirror \
-      "https://github.com/${repo}.git" "$dest"
+  local root="${DRIVE_REMOTE}:${DRIVE_ROOT}"
+  local state_file="$WORK_DIR/upstream.state" recorded="$WORK_DIR/recorded.state"
+  local mirror_current=0 seeded=0
+  local prev_meta="$WORK_DIR/prev-metadata/${repo}"
+  # Fetch settings for an existing mirror: always keep fetched objects in
+  # a new pack (never thousands of loose files to upload), and run any
+  # automatic repack in the foreground so it cannot race the upload.
+  local fetch_opts=(-c fetch.unpackLimit=1 -c gc.autoDetach=false -c maintenance.autoDetach=false)
+
+  upstream_state "$repo" >"$state_file" || return 1
+  if rclone cat "${root}/.state/${repo}.refs" >"$recorded" 2>/dev/null \
+    && state_is_current "$recorded" "$state_file"; then
+    mirror_current=1
+    echo "mirror unchanged since its last backup; skipping the git sync"
   fi
 
-  # LFS objects live outside a plain mirror clone. Seed them from the copy
-  # already on Drive so only new objects are downloaded from GitHub (a full
-  # LFS re-download every hour would use up the LFS bandwidth allowance).
-  # The auth header is scoped to github.com so it is never sent to the LFS
-  # storage host. A failure fails this repo's backup instead of hiding it;
-  # repos without LFS make this a no-op.
-  rclone copy "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git/lfs/objects" "$dest/lfs/objects" \
-    --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
-  git -C "$dest" -c "http.https://github.com/.extraHeader=${AUTH_HEADER}" lfs fetch --all
-
-  # Belt-and-braces: the remote URL stored in the backup must be token-free.
-  git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
-
-  # Divergence / zero-ref guard, evaluated against the refs currently
-  # stored on Drive BEFORE overwriting the mirror:
-  #  - zero upstream refs while Drive holds refs: snapshot, then SKIP the
-  #    mirror sync so an emptied repo cannot wipe its own backup.
-  #  - a Drive ref whose commit no longer exists in any upstream ref
-  #    (force-push, or an unmerged branch deleted), or a deleted tag:
-  #    snapshot first, then sync (the mirror follows upstream, but the
-  #    previous state remains recoverable under .snapshots/). Deleting a
-  #    branch that was already merged loses nothing, so it takes no
-  #    snapshot and cannot push a real one out of the newest three.
-  list_local_refs "$dest" "$local_refs"
-  list_remote_refs "$repo" "$remote_refs"
-  if [[ ! -s "$local_refs" && -s "$remote_refs" ]]; then
-    echo "warning: upstream has zero refs while Drive holds a backup; preserving it"
-    snapshot_current "$repo" || return 1
-    skip_mirror=1
-  else
-    while IFS=' ' read -r ref old_hash; do
-      case "$ref" in
-        refs/pull/*) continue ;;
-      esac
-      new_hash="$(awk -v r="$ref" '$1 == r {v = $2} END {print v}' "$local_refs")"
-      if [[ "$new_hash" == "$old_hash" ]]; then
-        continue
+  if [[ "$mirror_current" -eq 0 ]]; then
+    if [[ -d "$dest" ]]; then
+      # Reused local checkout (when run on your own machine): update in place.
+      list_local_refs "$dest" "$remote_refs"
+      git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" "${fetch_opts[@]}" fetch --prune origin
+      seeded=1
+    else
+      # Start from the copy already on Drive and fetch only what is new.
+      # A fresh clone gets a newly generated pack from GitHub every time, so
+      # every change used to re-upload the whole repo and leave the old copy
+      # in Drive's trash. Seeding keeps existing packs byte-identical, so
+      # only the new pack is uploaded. The connectivity check also verifies
+      # the Drive copy is complete; if anything is off, fall back to a clone.
+      if rclone copy "${root}/${repo}.git" "$dest" --create-empty-src-dirs \
+          --transfers 8 --checkers 8 --retries 3 \
+        && [[ -f "$dest/HEAD" ]] \
+        && mkdir -p "$dest/refs/heads" "$dest/refs/tags" "$dest/objects/info" "$dest/objects/pack" \
+        && git -C "$dest" fsck --connectivity-only --no-dangling --no-progress \
+        && list_local_refs "$dest" "$remote_refs" \
+        && git -C "$dest" -c "http.extraHeader=${AUTH_HEADER}" "${fetch_opts[@]}" fetch --prune origin; then
+        seeded=1
+      else
+        echo "could not update the Drive copy in place; cloning fresh"
+        rm -rf "$dest"
+        git -c "http.extraHeader=${AUTH_HEADER}" clone --mirror \
+          "https://github.com/${repo}.git" "$dest"
       fi
-      if [[ -z "$new_hash" && "$ref" == refs/tags/* ]]; then
-        diverged=1
-        break
-      fi
-      if ! still_reachable "$dest" "$old_hash"; then
-        diverged=1
-        break
-      fi
-    done <"$remote_refs"
-    if [[ "$diverged" -eq 1 ]]; then
-      snapshot_current "$repo" || return 1
     fi
-  fi
 
-  # rclone sync uploads only what changed since last run. A repo that has
-  # disappeared from the GitHub listing is never visited, so its last
-  # backup on Drive survives untouched (see the orphan check below).
-  if [[ "$skip_mirror" -eq 0 ]]; then
-    rclone sync "$dest" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.git" \
-      --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
-  fi
+    # LFS objects live outside a plain mirror clone. A seeded mirror already
+    # holds the ones on Drive; a fresh clone copies them from Drive first, so
+    # only new objects are downloaded from GitHub (a full LFS re-download
+    # every hour would use up the LFS bandwidth allowance). The auth header
+    # is scoped to github.com so it is never sent to the LFS storage host.
+    # A failure fails this repo's backup instead of hiding it; repos without
+    # LFS make this a no-op.
+    if [[ "$seeded" -eq 0 ]]; then
+      rclone copy "${root}/${repo}.git/lfs/objects" "$dest/lfs/objects" \
+        --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
+    fi
+    git -C "$dest" -c "http.https://github.com/.extraHeader=${AUTH_HEADER}" lfs fetch --all
 
-  # Browsable source snapshot: a zip of the default branch's working tree
-  # (git archive of HEAD; export-ignore files excluded, LFS files remain
-  # pointer files). Sits next to the mirror as <repo>.src.zip.
-  if git -C "$dest" rev-parse --verify HEAD >/dev/null 2>&1; then
-    zip_tmp="$WORK_DIR/zips/${repo}.zip"
-    mkdir -p "$(dirname "$zip_tmp")"
-    git -C "$dest" archive --format=zip --output="$zip_tmp" HEAD || return 1
-    # Replace any LFS pointer entries with the real objects from the
-    # mirror's LFS store so the zip is genuinely browsable/runnable.
-    python3 "$SCRIPT_DIR/scripts/expand_lfs_zip.py" "$zip_tmp" "$dest/lfs/objects" || return 1
-    rclone copyto "$zip_tmp" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}.src.zip" || return 1
+    # Belt-and-braces: the remote URL stored in the backup must be token-free.
+    git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
+
+    # Divergence / zero-ref guard, evaluated against the refs currently
+    # stored on Drive BEFORE overwriting the mirror:
+    #  - zero upstream refs while Drive holds refs: snapshot, then SKIP the
+    #    mirror sync so an emptied repo cannot wipe its own backup.
+    #  - a Drive ref whose commit no longer exists in any upstream ref
+    #    (force-push, or an unmerged branch deleted), or a deleted tag:
+    #    snapshot first, then sync (the mirror follows upstream, but the
+    #    previous state remains recoverable under .snapshots/). Deleting a
+    #    branch that was already merged loses nothing, so it takes no
+    #    snapshot and cannot push a real one out of the newest three.
+    list_local_refs "$dest" "$local_refs"
+    if [[ "$seeded" -eq 0 ]]; then
+      list_remote_refs "$repo" "$remote_refs"
+    fi
+    if [[ ! -s "$local_refs" && -s "$remote_refs" ]]; then
+      echo "warning: upstream has zero refs while Drive holds a backup; preserving it"
+      snapshot_current "$repo" || return 1
+      skip_mirror=1
+    else
+      while IFS=' ' read -r ref old_hash; do
+        case "$ref" in
+          refs/pull/*) continue ;;
+        esac
+        new_hash="$(awk -v r="$ref" '$1 == r {v = $2} END {print v}' "$local_refs")"
+        if [[ "$new_hash" == "$old_hash" ]]; then
+          continue
+        fi
+        if [[ -z "$new_hash" && "$ref" == refs/tags/* ]]; then
+          diverged=1
+          break
+        fi
+        if ! still_reachable "$dest" "$old_hash"; then
+          diverged=1
+          break
+        fi
+      done <"$remote_refs"
+      if [[ "$diverged" -eq 1 ]]; then
+        snapshot_current "$repo" || return 1
+      fi
+    fi
+
+    # rclone sync uploads only what changed since last run. A repo that has
+    # disappeared from the GitHub listing is never visited, so its last
+    # backup on Drive survives untouched (see the orphan check below).
+    if [[ "$skip_mirror" -eq 0 ]]; then
+      # --checksum compares content, not timestamps, so unchanged files are
+      # never touched on Drive.
+      rclone sync "$dest" "${root}/${repo}.git" --checksum \
+        --create-empty-src-dirs --transfers 8 --checkers 8 --retries 3 || return 1
+    fi
+
+    # Browsable source snapshot: a zip of the default branch's working tree
+    # (git archive of HEAD; export-ignore files excluded, LFS files remain
+    # pointer files). Sits next to the mirror as <repo>.src.zip.
+    if git -C "$dest" rev-parse --verify HEAD >/dev/null 2>&1; then
+      zip_tmp="$WORK_DIR/zips/${repo}.zip"
+      mkdir -p "$(dirname "$zip_tmp")"
+      git -C "$dest" archive --format=zip --output="$zip_tmp" HEAD || return 1
+      # Replace any LFS pointer entries with the real objects from the
+      # mirror's LFS store so the zip is genuinely browsable/runnable.
+      python3 "$SCRIPT_DIR/scripts/expand_lfs_zip.py" "$zip_tmp" "$dest/lfs/objects" || return 1
+      rclone copyto "$zip_tmp" "${root}/${repo}.src.zip" --checksum || return 1
+    fi
+
+    # Record what was backed up, so the next run can skip this repo while
+    # nothing changes upstream. Written only after the mirror and zip are
+    # safely on Drive; an emptied repo (mirror sync skipped) records nothing.
+    if [[ "$skip_mirror" -eq 0 ]]; then
+      { echo "checked $(date -u +%s)"; cat "$state_file"; } >"$WORK_DIR/new.state"
+      rclone copyto "$WORK_DIR/new.state" "${root}/.state/${repo}.refs" || return 1
+    fi
   fi
 
   # API metadata the mirror cannot contain: issues, PRs/reviews/comments,
@@ -261,8 +337,13 @@ backup_one() {
   # rulesets/branch protection, wiki mirror, recent Actions runs, and
   # security alerts where the token permits. See scripts/metadata.sh.
   meta_dir="$WORK_DIR/metadata/${repo}"
-  mkdir -p "$(dirname "$meta_dir")"
-  "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
+  mkdir -p "$(dirname "$meta_dir")" "$prev_meta"
+  # The previous export, fetched once: it feeds the deletion check below
+  # and lets metadata.sh reuse reviews of closed PRs that have not changed.
+  rclone copy "${root}/${repo}-metadata" "$prev_meta" --include "/*.json" \
+    --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
+  PREV_META_DIR="$prev_meta" REUSE_REVIEWS="$mirror_current" \
+    "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
 
   # Metadata-divergence guard: the git-ref snapshot above cannot see
   # API-only deletions. If an issue/PR/comment present in Drive's last
@@ -272,19 +353,18 @@ backup_one() {
   for spec in "issues:number" "pulls:number" "issue-comments:id" "pull-comments:id"; do
     kind="${spec%%:*}"
     key="${spec##*:}"
-    remote_meta="$WORK_DIR/remote-$kind.json"
-    if rclone cat "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/$kind.json" \
-      >"$remote_meta" 2>/dev/null && [[ -s "$remote_meta" && -f "$meta_dir/$kind.json" ]]; then
-      missing="$(jq -r ".[].${key}" "$remote_meta" 2>/dev/null | while IFS= read -r num; do
-        jq -e --argjson n "$num" --arg k "$key" 'map(.[$k]) | index($n) == null' "$meta_dir/$kind.json" >/dev/null 2>&1 && echo x
-      done | wc -l | tr -d ' ')"
-      if [[ "$missing" -gt 0 ]]; then
+    remote_meta="$prev_meta/$kind.json"
+    if [[ -s "$remote_meta" && -f "$meta_dir/$kind.json" ]]; then
+      missing="$(jq -n --arg k "$key" --slurpfile old "$remote_meta" --slurpfile new "$meta_dir/$kind.json" '
+        def items: if type == "array" then .[] else empty end;
+        (INDEX($new[0] | items; .[$k] | tostring)) as $have
+        | [$old[0] | items | select($have[.[$k] | tostring] == null)] | length' 2>/dev/null || echo 0)"
+      if [[ "$missing" =~ ^[0-9]+$ && "$missing" -gt 0 ]]; then
         meta_diverged=1
       fi
     fi
   done
-  remote_latest="$(rclone cat "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata/releases.json" 2>/dev/null \
-    | jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' 2>/dev/null || true)"
+  remote_latest="$(jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' "$prev_meta/releases.json" 2>/dev/null || true)"
   local_latest="$(jq -r 'map(select(.prerelease == false and .draft == false)) | first | .tag_name // empty' "$meta_dir/releases.json" 2>/dev/null || true)"
   if [[ -n "$remote_latest" && "$remote_latest" != "$local_latest" ]]; then
     meta_diverged=1
@@ -299,7 +379,7 @@ backup_one() {
   # local release-assets dir is empty/absent — syncing it wholesale would
   # delete the good Drive copies, so it must not run in that case.
   rclone sync "$meta_dir" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${repo}-metadata" \
-    --create-empty-src-dirs --exclude "release-assets/**" \
+    --create-empty-src-dirs --exclude "release-assets/**" --checksum \
     --transfers 8 --checkers 8 --retries 3 || return 1
   asset_files=("$meta_dir"/release-assets/*/*)
   if [[ -e "${asset_files[0]}" ]]; then
@@ -339,6 +419,10 @@ for ((i = 0; i < total; i++)); do
       -e "s|${AUTH_HEADER}|<redacted>|g" "$log_file" | tail -20 >&2
     failures=$((failures + 1))
   fi
+  # Free this repo's working copies before the next one, so runner disk
+  # use stays at one repo's size instead of all of them.
+  rm -rf "${WORK_DIR:?}/mirrors/${repo}.git" "${WORK_DIR:?}/metadata/${repo}" \
+    "${WORK_DIR:?}/prev-metadata/${repo}" "${WORK_DIR:?}/zips/${repo}.zip"
 done
 
 # --- orphan check (count only, names never printed) -------------------------
@@ -369,7 +453,7 @@ while IFS= read -r owner; do
       orphans=$((orphans + 1))
     fi
   done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}/${owner}" 2>/dev/null | awk '{print $NF}')
-done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}" 2>/dev/null | awk '{print $NF}' | grep -v '^\.snapshots$')
+done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}" 2>/dev/null | awk '{print $NF}' | grep -v -E '^\.(snapshots|state)$')
 echo "Drive orphan check: ${existing} mirror folder(s) on Drive, ${orphans} orphaned (not in current GitHub listing; left untouched)."
 
 if [[ $failures -gt 0 ]]; then
