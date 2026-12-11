@@ -47,6 +47,10 @@ jobs:
       REPO_AFFILIATION: ${{ vars.REPO_AFFILIATION }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Keep the built-in token out of git's config, so it can never
+          # replace the backup token on a git request to a private repo.
+          persist-credentials: false
 
       - name: Install rclone
         run: |

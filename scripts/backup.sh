@@ -128,7 +128,9 @@ list_remote_refs() {
 # skipped entirely: no clone, no LFS scan, no upload, no zip rebuild.
 upstream_state() {
   local repo="$1"
-  git -c "http.extraHeader=${AUTH_HEADER}" ls-remote --symref "https://github.com/${repo}.git" \
+  # Run outside any repo: inside the workflow's checkout, that repo's own
+  # saved credentials would replace ours and hide private repos.
+  git -C "$WORK_DIR" -c "http.extraHeader=${AUTH_HEADER}" ls-remote --symref "https://github.com/${repo}.git" \
     | awk -F'\t' '$2 == "HEAD" && $1 ~ /^ref: / {print "HEAD " substr($1, 6); next}
                   $2 ~ /^refs\// && $2 !~ /\^\{\}$/ {print $2" "$1}' \
     | LC_ALL=C sort
