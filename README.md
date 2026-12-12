@@ -37,7 +37,7 @@ The orchestrator repo is public on purpose: public repositories receive unlimite
 **Safe by design**
 
 - The public repo holds only the workflow and backup script — no backed-up code is ever stored in git.
-- Credentials live exclusively in encrypted Actions secrets; the built-in `GITHUB_TOKEN` is scoped to `contents: read` and is never used to reach private repos.
+- Credentials live exclusively in encrypted Actions secrets. The built-in `GITHUB_TOKEN` is never used to reach backed-up repos and is not saved in git config; it only opens and closes the generic failure issue and starts the next run. A private repo's failure output is cut to its error lines with ref names and paths removed before it reaches the public log.
 - Git authentication travels in an HTTP header rather than a credential URL, and every mirror's remote is reset to a clean `https://github.com/...` URL before upload, so no token can be backed up inside a `.git/config`.
 - A concurrency guard prevents overlapping runs, and jobs are capped at six hours.
 - Failed runs open a single generic `Backup failed` issue (run link only — no repo names or credentials) that auto-closes on the next success; an optional `HEALTHCHECK_URL` secret enables an external dead-man's-switch ping on every run outcome.

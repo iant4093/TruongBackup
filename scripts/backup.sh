@@ -41,6 +41,11 @@ export GIT_TERMINAL_PROMPT=0
 _b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | tr -d '\n' | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
 AUTH_HEADER="Authorization: Basic ${_b64}"
 export AUTH_HEADER
+# Actions masks the token secret itself, but not this encoded form of it,
+# so register it too: it can then never appear in the public log.
+if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  echo "::add-mask::${_b64}"
+fi
 unset _b64
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -428,8 +433,20 @@ for ((i = 0; i < total; i++)); do
     echo "done [${n}/${total}] ${label}"
   else
     echo "FAILED [${n}/${total}] ${label}" >&2
-    sed -e "s|${repo}|${label}|g" -e "s|${bare}|${label}|g" \
-      -e "s|${AUTH_HEADER}|<redacted>|g" "$log_file" | tail -20 >&2
+    if [[ "$is_private" == "true" ]]; then
+      # A private repo's tool output can name its branches, tags and files,
+      # and this log is public, so show only its error lines, with ref
+      # names and paths removed.
+      grep -E '^(fatal|error|ERROR|remote:|warning:)' "$log_file" \
+        | sed -E -e "s|${repo}|${label}|g" -e "s|${bare}|${label}|g" \
+          -e "s|${AUTH_HEADER}|<redacted>|g" \
+          -e 's#^ERROR : [^:]*:#ERROR : <path>:#' \
+          -e 's#refs/[^ :'"'"'"]*#refs/<redacted>#g' -e 's#'"'"'[^'"'"']*'"'"'#<redacted>#g' \
+        | tail -5 >&2 || true
+    else
+      sed -e "s|${repo}|${label}|g" -e "s|${bare}|${label}|g" \
+        -e "s|${AUTH_HEADER}|<redacted>|g" "$log_file" | tail -20 >&2
+    fi
     failures=$((failures + 1))
   fi
   # Free this repo's working copies before the next one, so runner disk
