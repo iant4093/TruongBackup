@@ -41,21 +41,37 @@ if [[ "$(cat "$OUT/repo.json")" == "{}" ]]; then
   echo "metadata: core repo fetch failed for ${REPO}; aborting to preserve last good snapshot" >&2
   exit 1
 fi
-fetch labels.json "repos/${REPO}/labels?per_page=100" '[]'
-fetch milestones.json "repos/${REPO}/milestones?state=all&per_page=100" '[]'
-fetch issues.json "repos/${REPO}/issues?state=all&per_page=100" '[]'
-fetch pulls.json "repos/${REPO}/pulls?state=all&per_page=100" '[]'
-fetch issue-comments.json "repos/${REPO}/issues/comments?per_page=100" '[]'
-fetch pull-comments.json "repos/${REPO}/pulls/comments?per_page=100" '[]'
-fetch releases.json "repos/${REPO}/releases?per_page=100" '[]'
-fetch collaborators.json "repos/${REPO}/collaborators?per_page=100" '[]'
-fetch rulesets.json "repos/${REPO}/rulesets?per_page=100" '[]'
+# The remaining endpoints are independent, so fetch them in parallel:
+# most of a quiet repo's time is spent waiting on these API calls.
+fetch labels.json "repos/${REPO}/labels?per_page=100" '[]' &
+fetch milestones.json "repos/${REPO}/milestones?state=all&per_page=100" '[]' &
+fetch issues.json "repos/${REPO}/issues?state=all&per_page=100" '[]' &
+fetch pulls.json "repos/${REPO}/pulls?state=all&per_page=100" '[]' &
+fetch issue-comments.json "repos/${REPO}/issues/comments?per_page=100" '[]' &
+fetch pull-comments.json "repos/${REPO}/pulls/comments?per_page=100" '[]' &
+fetch releases.json "repos/${REPO}/releases?per_page=100" '[]' &
+fetch collaborators.json "repos/${REPO}/collaborators?per_page=100" '[]' &
+fetch rulesets.json "repos/${REPO}/rulesets?per_page=100" '[]' &
 # Newest 100 runs only: this endpoint returns an object, so merging pages
 # would keep just the last (oldest) page, and the run list grows forever.
-fetch actions-runs.json "repos/${REPO}/actions/runs?per_page=100" '{}' single
-fetch dependabot-alerts.json "repos/${REPO}/dependabot/alerts?state=all&per_page=100" '[]'
-fetch code-scanning-alerts.json "repos/${REPO}/code-scanning/alerts?per_page=100" '[]'
-fetch secret-scanning-alerts.json "repos/${REPO}/secret-scanning/alerts?per_page=100" '[]'
+fetch actions-runs.json "repos/${REPO}/actions/runs?per_page=100" '{}' single &
+fetch dependabot-alerts.json "repos/${REPO}/dependabot/alerts?state=all&per_page=100" '[]' &
+fetch code-scanning-alerts.json "repos/${REPO}/code-scanning/alerts?per_page=100" '[]' &
+fetch secret-scanning-alerts.json "repos/${REPO}/secret-scanning/alerts?per_page=100" '[]' &
+wait
+
+# The raw run list is about 15 KB per run and changes every hour on any
+# repo with CI, and Drive keeps up to 100 old versions of a changed file
+# for 30 days. Keep only the fields that describe each run (~1-2% of it).
+if jq '{total_count, workflow_runs: [(.workflow_runs // [])[] | {id, name, display_title,
+      event, status, conclusion, head_branch, head_sha, run_number, run_attempt,
+      created_at, updated_at, run_started_at, html_url, path,
+      actor: .actor.login, triggering_actor: .triggering_actor.login}]}' \
+    "$OUT/actions-runs.json" >"$OUT/.tmp-runs" 2>/dev/null; then
+  mv "$OUT/.tmp-runs" "$OUT/actions-runs.json"
+else
+  rm -f "$OUT/.tmp-runs"
+fi
 
 # Branch protection detail for the default branch ({} when unprotected).
 default_branch="$(jq -r '.default_branch // empty' "$OUT/repo.json" 2>/dev/null || true)"
@@ -67,10 +83,10 @@ fi
 
 # Reviews (approval bodies/states) aggregated across every PR. That is one
 # request per PR, so the count grows with the repo's history. When the
-# caller says the repo is unchanged since a recent full export
-# (REUSE_REVIEWS=1, PREV_META_DIR holding that export), the reviews of
-# closed PRs whose updated_at is unchanged are copied from it instead;
-# open PRs are always fetched. A full refetch still happens at least daily.
+# caller allows it (REUSE_REVIEWS=1, PREV_META_DIR holding the previous
+# export), the reviews of closed PRs whose updated_at is unchanged are
+# copied from it instead; open PRs are always fetched. The caller turns
+# this off for one run a day, so every review is still refetched daily.
 printf '[]\n' >"$OUT/reviews.json"
 reviews_tmp="$(mktemp)"
 reuse_nums='[]'
