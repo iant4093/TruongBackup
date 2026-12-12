@@ -136,15 +136,15 @@ upstream_state() {
     | LC_ALL=C sort
 }
 
-# A recorded state counts only for a day, so every mirror is still fully
-# refreshed and re-verified at least once every 24 hours.
+# The recorded state's first line holds when the repo last had a full
+# pass (mirror re-verified from Drive, every PR review refetched). A repo
+# is skipped only while that is under a day old, so every mirror is still
+# fully refreshed at least once every 24 hours however often it changes.
 STATE_MAX_AGE=86400
-state_is_current() {
-  local recorded="$1" upstream="$2" checked
-  checked="$(head -1 "$recorded" | awk '$1 == "checked" {print $2}')"
-  [[ "$checked" =~ ^[0-9]+$ ]] || return 1
-  (( $(date -u +%s) - checked < STATE_MAX_AGE )) || return 1
-  tail -n +2 "$recorded" | cmp -s - "$upstream"
+recorded_full_pass() {
+  local checked
+  checked="$(head -1 "$1" 2>/dev/null | awk '$1 == "checked" {print $2}')"
+  [[ "$checked" =~ ^[0-9]+$ ]] && echo "$checked" || echo 0
 }
 
 # True when the commit an old ref pointed at is still contained in some
@@ -202,7 +202,7 @@ backup_one() {
   local spec="" kind="" key=""
   local root="${DRIVE_REMOTE}:${DRIVE_ROOT}"
   local state_file="$WORK_DIR/upstream.state" recorded="$WORK_DIR/recorded.state"
-  local mirror_current=0 seeded=0
+  local mirror_current=0 seeded=0 full_due=1 last_full=0
   local prev_meta="$WORK_DIR/prev-metadata/${repo}"
   # Fetch settings for an existing mirror: always keep fetched objects in
   # a new pack (never thousands of loose files to upload), and run any
@@ -210,8 +210,13 @@ backup_one() {
   local fetch_opts=(-c fetch.unpackLimit=1 -c gc.autoDetach=false -c maintenance.autoDetach=false)
 
   upstream_state "$repo" >"$state_file" || return 1
-  if rclone cat "${root}/.state/${repo}.refs" >"$recorded" 2>/dev/null \
-    && state_is_current "$recorded" "$state_file"; then
+  : >"$recorded"
+  rclone cat "${root}/.state/${repo}.refs" >"$recorded" 2>/dev/null || : >"$recorded"
+  last_full="$(recorded_full_pass "$recorded")"
+  if (( $(date -u +%s) - last_full < STATE_MAX_AGE )); then
+    full_due=0
+  fi
+  if [[ "$full_due" -eq 0 ]] && tail -n +2 "$recorded" | cmp -s - "$state_file"; then
     mirror_current=1
     echo "mirror unchanged since its last backup; skipping the git sync"
   fi
@@ -257,6 +262,11 @@ backup_one() {
         --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
     fi
     git -C "$dest" -c "http.https://github.com/.extraHeader=${AUTH_HEADER}" lfs fetch --all
+
+    # Keep every ref in the single packed-refs file. A fetch writes each
+    # updated ref (every PR update touches refs/pull/*) as its own small
+    # file, which would pile up as thousands of tiny files on Drive.
+    git -C "$dest" pack-refs --all --prune
 
     # Belt-and-braces: the remote URL stored in the backup must be token-free.
     git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
@@ -329,7 +339,8 @@ backup_one() {
     # nothing changes upstream. Written only after the mirror and zip are
     # safely on Drive; an emptied repo (mirror sync skipped) records nothing.
     if [[ "$skip_mirror" -eq 0 ]]; then
-      { echo "checked $(date -u +%s)"; cat "$state_file"; } >"$WORK_DIR/new.state"
+      if [[ "$full_due" -eq 1 ]]; then last_full="$(date -u +%s)"; fi
+      { echo "checked ${last_full}"; cat "$state_file"; } >"$WORK_DIR/new.state"
       rclone copyto "$WORK_DIR/new.state" "${root}/.state/${repo}.refs" || return 1
     fi
   fi
@@ -344,7 +355,7 @@ backup_one() {
   # and lets metadata.sh reuse reviews of closed PRs that have not changed.
   rclone copy "${root}/${repo}-metadata" "$prev_meta" --include "/*.json" \
     --transfers 8 --checkers 8 --retries 3 2>/dev/null || true
-  PREV_META_DIR="$prev_meta" REUSE_REVIEWS="$mirror_current" \
+  PREV_META_DIR="$prev_meta" REUSE_REVIEWS="$(( 1 - full_due ))" \
     "$SCRIPT_DIR/scripts/metadata.sh" "$repo" "$meta_dir" || return 1
 
   # Metadata-divergence guard: the git-ref snapshot above cannot see
@@ -432,30 +443,22 @@ done
 # (deleted, renamed, transferred, or token lost access) is left untouched
 # as a frozen last backup. This reports how many exist so growth of
 # orphaned storage is visible in the (public) log without naming any repo.
-existing=0
-orphans=0
+# Sorted lists and comm instead of comparing every Drive folder with every
+# repo, so this stays instant with hundreds of repos.
+listed="$WORK_DIR/listed-repos"
+on_drive="$WORK_DIR/drive-repos"
+for e in "${ENTRIES[@]}"; do
+  printf '%s\n' "${e#*$'\t'}"
+done | LC_ALL=C sort -u >"$listed"
+: >"$on_drive"
 while IFS= read -r owner; do
   [[ -n "$owner" ]] || continue
-  while IFS= read -r d; do
-    case "$d" in
-      *.git) ;;
-      *) continue ;;
-    esac
-    existing=$((existing + 1))
-    key="${owner}/${d%.git}"
-    found=0
-    for e in "${ENTRIES[@]}"; do
-      IFS=$'\t' read -r _ip rp <<<"$e"
-      if [[ "$rp" == "$key" ]]; then
-        found=1
-        break
-      fi
-    done
-    if [[ "$found" -eq 0 ]]; then
-      orphans=$((orphans + 1))
-    fi
-  done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}/${owner}" 2>/dev/null | awk '{print $NF}')
+  rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}/${owner}" 2>/dev/null | awk '{print $NF}' \
+    | awk -v o="$owner" '/\.git$/ {sub(/\.git$/, ""); print o"/"$0}' >>"$on_drive"
 done < <(rclone lsd "${DRIVE_REMOTE}:${DRIVE_ROOT}" 2>/dev/null | awk '{print $NF}' | grep -v -E '^\.(snapshots|state)$')
+LC_ALL=C sort -u -o "$on_drive" "$on_drive"
+existing="$(grep -c . "$on_drive" || true)"
+orphans="$(LC_ALL=C comm -23 "$on_drive" "$listed" | grep -c . || true)"
 echo "Drive orphan check: ${existing} mirror folder(s) on Drive, ${orphans} orphaned (not in current GitHub listing; left untouched)."
 
 if [[ $failures -gt 0 ]]; then
