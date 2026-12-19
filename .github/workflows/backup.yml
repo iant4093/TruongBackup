@@ -46,7 +46,7 @@ jobs:
       DRIVE_ROOT: ${{ vars.DRIVE_ROOT }}
       REPO_AFFILIATION: ${{ vars.REPO_AFFILIATION }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Keep the built-in token out of git's config, so it can never
           # replace the backup token on a git request to a private repo.
